@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Carrel — project & task desk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Spectral:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root{
+    --paper:#FBFAF6; --card:#FFFFFF; --cardTint:#F6F2E9; --ink:#20242B; --inkSoft:#5A6068;
+    --inkFaint:#8A8F97; --line:#E4DECF; --lapis:#2E4A7D; --lapisSoft:#E7ECF4;
+    --madder:#A23B2E; --ochre:#BE861C; --verdigris:#4F7A66; --none:#B9B2A2;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:'IBM Plex Sans',system-ui,sans-serif;}
+  input,select,button{font-family:inherit;}
+  input:focus,select:focus{outline:2px solid #2E4A7D33;outline-offset:1px;}
+  .carrel-task{transition:background .15s;}
+  .carrel-task:hover{background:var(--cardTint);}
+  .ghostbtn{background:transparent;border:none;cursor:pointer;color:var(--inkFaint);padding:4px 6px;border-radius:6px;font-size:13px;}
+  .ghostbtn:hover{color:var(--ink);background:var(--line);}
+  .serif{font-family:'Spectral',Georgia,serif;}
+  @media (prefers-reduced-motion: reduce){*{transition:none !important;}}
+  a{color:var(--lapis);}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useRef } = React;
+
+// ---------- config / palette ----------
+const SCOPES = "https://www.googleapis.com/auth/calendar.events";
+const LS_STATE = "carrel_state_v1";
+const LS_CLIENT = "carrel_gcal_client_id";
+
+const PRIO = {
+  1:{label:"P1",color:"#A23B2E",name:"Now"},
+  2:{label:"P2",color:"#BE861C",name:"Soon"},
+  3:{label:"P3",color:"#4F7A66",name:"Ongoing"},
+  0:{label:"—",color:"#B9B2A2",name:"Unprioritized"},
+};
+const GROUPS = ["Builds","Writing","Teaching","Tools","Collaboration","Other"];
+
+const SEED_PROJECTS = [
+  {id:"midrash-core",name:"MiDRASH Core",group:"Builds",pinned:true},
+  {id:"genizanexus",name:"GenizaNexus",group:"Builds"},
+  {id:"rashi-colors",name:"Rashi in Colors",group:"Builds"},
+  {id:"rashi-synoptic",name:"Rashi Synoptic Tool",group:"Tools"},
+  {id:"gabbai",name:"Gabbai Book",group:"Writing"},
+  {id:"biblissima",name:"Biblissima+ Paper",group:"Writing"},
+  {id:"prima",name:"PRIMA Workshop",group:"Writing"},
+  {id:"dh-seminar",name:"DH Seminar Proposal",group:"Teaching"},
+  {id:"stokes",name:"Peter Stokes Collab",group:"Collaboration"},
+  {id:"haifa-lavee",name:"Haifa / Lavee",group:"Collaboration"},
+];
+const SEED_TASKS = [
+  {title:"Summarize Omer Ventura talk",projectId:"midrash-core",priority:1,due:null},
+  {title:"Define Layer 2 scope (after Layer 1 crosswalk)",projectId:"midrash-core",priority:2,due:null},
+  {title:'Prep "Rashi in Colors" for Lavee meeting',projectId:"rashi-colors",priority:1,due:"2026-06-29",time:"09:00"},
+  {title:"Confirm co-teaching with Nachum",projectId:"dh-seminar",priority:1,due:null},
+  {title:"Confirm remaining steps to publication",projectId:"gabbai",priority:2,due:null},
+  {title:"Chase co-author responses",projectId:"biblissima",priority:2,due:null},
+  {title:"Draft full paper (Tours, Oct 2026)",projectId:"prima",priority:3,due:"2026-09-15"},
+  {title:"Bi-script scribes — case studies",projectId:"stokes",priority:3,due:null},
+];
+
+const uid = () => Math.random().toString(36).slice(2,10);
+const todayStr = () => new Date().toLocaleDateString("en-CA");
+const pad2 = (n) => String(n).padStart(2,"0");
+const seedTasks = () => SEED_TASKS.map(t => ({id:uid(),done:false,kind:t.time?"meeting":"task",createdAt:Date.now(),endTime:null,location:null,...t}));
+
+function fmtDue(due){
+  if(!due) return "";
+  const d = new Date(due+"T00:00:00");
+  return d.toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric"});
+}
+function nextDay(due){
+  const d = new Date(due+"T00:00:00"); d.setDate(d.getDate()+1);
+  return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+}
+function addHour(time){
+  const [h,m]=time.split(":").map(Number);
+  const d=new Date(); d.setHours(h+1,m,0,0);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+// ---------- Google auth + calendar ----------
+let tokenClient = null;
+let accessToken = null;
+let tokenExpiry = 0;
+
+function buildTokenClient(clientId){
+  if(typeof google === "undefined" || !google.accounts) throw new Error("Google library not loaded yet — try again in a moment.");
+  tokenClient = google.accounts.oauth2.initTokenClient({ client_id: clientId, scope: SCOPES, callback: ()=>{} });
+}
+function ensureToken(clientId){
+  return new Promise((resolve,reject)=>{
+    if(accessToken && Date.now() < tokenExpiry){ resolve(accessToken); return; }
+    try{ if(!tokenClient) buildTokenClient(clientId); }catch(e){ reject(e); return; }
+    tokenClient.callback = (resp)=>{
+      if(resp && resp.access_token){
+        accessToken = resp.access_token;
+        tokenExpiry = Date.now() + (resp.expires_in*1000) - 60000;
+        resolve(accessToken);
+      } else reject(new Error("Authorization was cancelled or failed."));
+    };
+    tokenClient.requestAccessToken({ prompt: accessToken ? "" : "consent" });
+  });
+}
+async function createCalendarEvent(item, projectName, clientId){
+  const token = await ensureToken(clientId);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let start, end, timed = !!(item.due && item.time);
+  if(timed){
+    const endTime = item.endTime || addHour(item.time);
+    start = { dateTime: `${item.due}T${item.time}:00`, timeZone: tz };
+    end   = { dateTime: `${item.due}T${endTime}:00`, timeZone: tz };
+  } else {
+    start = { date: item.due };
+    end   = { date: nextDay(item.due) };
+  }
+  const body = {
+    summary: item.title,
+    start, end,
+    location: item.location || undefined,
+    description: `${projectName?`Project: ${projectName}\n`:""}Priority: ${PRIO[item.priority].label}\n— added from Carrel`,
+    reminders: timed ? { useDefault:false, overrides:[{method:"popup",minutes:30}] } : { useDefault:true },
+  };
+  const res = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events",{
+    method:"POST",
+    headers:{ Authorization:`Bearer ${token}`, "Content-Type":"application/json" },
+    body: JSON.stringify(body),
+  });
+  if(!res.ok){
+    if(res.status === 401){ accessToken=null; tokenExpiry=0; }
+    throw new Error(`Calendar API ${res.status}: ${await res.text()}`);
+  }
+  return res.json();
+}
+
+// ---------- app ----------
+function App(){
+  const [projects,setProjects] = useState(()=>{ try{return JSON.parse(localStorage.getItem(LS_STATE)).projects||SEED_PROJECTS;}catch{return SEED_PROJECTS;} });
+  const [tasks,setTasks] = useState(()=>{ try{return JSON.parse(localStorage.getItem(LS_STATE)).tasks||seedTasks();}catch{return seedTasks();} });
+  const [clientId,setClientId] = useState(()=> localStorage.getItem(LS_CLIENT) || "");
+  const [connected,setConnected] = useState(false);
+  const [toast,setToast] = useState(null);
+
+  // add bar
+  const [draft,setDraft]=useState("");
+  const [draftKind,setDraftKind]=useState("task");
+  const [draftProject,setDraftProject]=useState("midrash-core");
+  const [draftPrio,setDraftPrio]=useState(2);
+  const [draftDue,setDraftDue]=useState("");
+  const [draftTime,setDraftTime]=useState("");
+  const [draftEnd,setDraftEnd]=useState("");
+  const [draftLoc,setDraftLoc]=useState("");
+  const inputRef = useRef(null);
+
+  // view
+  const [groupBy,setGroupBy]=useState("priority");
+  const [filter,setFilter]=useState("all");
+  const [search,setSearch]=useState("");
+  const [showDone,setShowDone]=useState(false);
+  const [editingId,setEditingId]=useState(null);
+  const [manageOpen,setManageOpen]=useState(false);
+  const [setupOpen,setSetupOpen]=useState(false);
+
+  useEffect(()=>{ localStorage.setItem(LS_STATE, JSON.stringify({projects,tasks})); },[projects,tasks]);
+
+  const projById = useMemo(()=>Object.fromEntries(projects.map(p=>[p.id,p])),[projects]);
+  const flash = (msg)=>{ setToast(msg); setTimeout(()=>setToast(null),3200); };
+
+  const addTask = ()=>{
+    const title=draft.trim(); if(!title) return;
+    setTasks(t=>[{
+      id:uid(),title,kind:draftKind,projectId:draftProject,priority:draftPrio,
+      due:draftDue||null,
+      time:draftKind==="meeting"?(draftTime||null):(draftTime||null),
+      endTime:draftKind==="meeting"?(draftEnd||null):null,
+      location:draftKind==="meeting"?(draftLoc.trim()||null):null,
+      done:false,createdAt:Date.now()
+    },...t]);
+    setDraft("");setDraftDue("");setDraftTime("");setDraftEnd("");setDraftLoc("");
+    inputRef.current && inputRef.current.focus();
+  };
+  const patch=(id,p)=>setTasks(t=>t.map(x=>x.id===id?{...x,...p}:x));
+  const remove=(id)=>setTasks(t=>t.filter(x=>x.id!==id));
+  const cyclePrio=(id,c)=>patch(id,{priority:c===1?2:c===2?3:c===3?0:1});
+
+  const connectGoogle = async ()=>{
+    if(!clientId){ setSetupOpen(true); flash("Add your Google Client ID in Setup first."); return; }
+    try{ await ensureToken(clientId); setConnected(true); flash("Connected to Google Calendar."); }
+    catch(e){ flash(e.message); }
+  };
+  const toCalendar = async (t)=>{
+    if(!t.due){ flash("Give it a date first (open ✎ to add one)."); return; }
+    if(!clientId){ setSetupOpen(true); flash("Add your Google Client ID in Setup first."); return; }
+    try{
+      const pr = projById[t.projectId];
+      await createCalendarEvent(t, pr?pr.name:"", clientId);
+      setConnected(true);
+      flash(`Added to Google Calendar: ${t.title}`);
+    }catch(e){ flash(e.message); }
+  };
+
+  const today=todayStr();
+  const weekAhead=(()=>{const d=new Date();d.setDate(d.getDate()+7);return d.toLocaleDateString("en-CA");})();
+  const matchFilter=(t)=>{
+    if(filter==="p1") return t.priority===1;
+    if(filter==="today") return t.due===today;
+    if(filter==="overdue") return t.due && t.due<today;
+    if(filter==="week") return t.due && t.due>=today && t.due<=weekAhead;
+    return true;
+  };
+  const visible = tasks.filter(t=>showDone||!t.done).filter(matchFilter)
+    .filter(t=>!search.trim()||t.title.toLowerCase().includes(search.toLowerCase()));
+  const byDue=(a,b)=>{ if(!!a.due!==!!b.due) return a.due?-1:1; if(a.due&&b.due&&a.due!==b.due) return a.due<b.due?-1:1; return b.createdAt-a.createdAt; };
+
+  let sections=[];
+  if(groupBy==="priority"){
+    [1,2,3,0].forEach(p=>{ const items=visible.filter(t=>t.priority===p).sort(byDue);
+      if(items.length) sections.push({key:p,title:`${PRIO[p].label} · ${PRIO[p].name}`,color:PRIO[p].color,items}); });
+  } else {
+    [...projects].sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0)).forEach(pr=>{ const items=visible.filter(t=>t.projectId===pr.id).sort(byDue);
+      if(items.length) sections.push({key:pr.id,title:pr.name,color:"#2E4A7D",pinned:pr.pinned,items}); });
+  }
+
+  const openTasks=tasks.filter(t=>!t.done);
+  const stat={ p1:openTasks.filter(t=>t.priority===1).length, today:openTasks.filter(t=>t.due===today).length, overdue:openTasks.filter(t=>t.due&&t.due<today).length };
+
+  const addProject=(name,group)=>{ const n=name.trim(); if(!n) return; setProjects(ps=>[...ps,{id:uid(),name:n,group:group||"Other"}]); };
+  const removeProject=(id)=>{ setProjects(ps=>ps.filter(p=>p.id!==id)); setTasks(t=>t.map(x=>x.projectId===id?{...x,projectId:""}:x)); };
+  const resetAll=()=>{ if(confirm("Reset Carrel to the original seed projects and tasks? Clears anything you've added.")){ setProjects(SEED_PROJECTS); setTasks(seedTasks()); } };
+  const saveClientId=(v)=>{ setClientId(v); localStorage.setItem(LS_CLIENT,v.trim()); tokenClient=null; accessToken=null; tokenExpiry=0; };
+
+  const V="#2E4A7D", LINE="#E4DECF", PAPER="#FBFAF6", CARD="#FFFFFF", INK="#20242B", SOFT="#5A6068", FAINT="#8A8F97", TINT="#F6F2E9", LAPSOFT="#E7ECF4";
+  const Chip=({active,onClick,children})=>(
+    <button onClick={onClick} style={{fontSize:13,padding:"5px 12px",borderRadius:999,cursor:"pointer",
+      border:`1px solid ${active?V:LINE}`,background:active?V:"transparent",color:active?"#fff":SOFT}}>{children}</button>
+  );
+  const fld={fontSize:13,padding:"6px 8px",borderRadius:7,border:`1px solid ${LINE}`,background:PAPER,color:INK};
+
+  return (
+    <div style={{minHeight:"100vh",paddingBottom:80}}>
+      {/* masthead */}
+      <header style={{borderBottom:`1px solid ${LINE}`,background:CARD,position:"sticky",top:0,zIndex:5}}>
+        <div style={{maxWidth:920,margin:"0 auto",padding:"16px 20px",display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
+          <div style={{width:38,height:38,borderRadius:8,background:V,color:"#fff",display:"grid",placeItems:"center",fontSize:22,fontWeight:600,flexShrink:0}} className="serif">C</div>
+          <div style={{marginRight:"auto"}}>
+            <div className="serif" style={{fontSize:24,fontWeight:600,lineHeight:1}}>Carrel</div>
+            <div style={{fontSize:12.5,color:FAINT,marginTop:3}}>Project &amp; task desk</div>
+          </div>
+          {[["P1 open",stat.p1,"#A23B2E"],["Due today",stat.today,V],["Overdue",stat.overdue,"#A23B2E"]].map(([l,n,c])=>(
+            <div key={l} style={{textAlign:"center",minWidth:60}}>
+              <div className="serif" style={{fontSize:22,fontWeight:600,color:n?c:FAINT}}>{n}</div>
+              <div style={{fontSize:10.5,color:FAINT,textTransform:"uppercase",letterSpacing:".06em"}}>{l}</div>
+            </div>
+          ))}
+          <button onClick={connectGoogle} style={{fontSize:13,padding:"7px 14px",borderRadius:8,cursor:"pointer",
+            border:`1px solid ${connected?"#4F7A66":LINE}`,background:connected?"#EAF1ED":"#fff",color:connected?"#4F7A66":INK,fontWeight:600}}>
+            {connected?"✓ Google Calendar":"Connect Google"}
+          </button>
+          <button className="ghostbtn" onClick={()=>setSetupOpen(o=>!o)} title="Setup">⚙</button>
+        </div>
+        {setupOpen && (
+          <div style={{borderTop:`1px solid ${LINE}`,background:TINT}}>
+            <div style={{maxWidth:920,margin:"0 auto",padding:"16px 20px",fontSize:13,color:SOFT,lineHeight:1.6}}>
+              <b style={{color:INK}}>One-time Google setup</b> (so the app can write to your calendar directly):
+              <ol style={{margin:"8px 0",paddingLeft:20}}>
+                <li>Go to <a href="https://console.cloud.google.com/" target="_blank">Google Cloud Console</a> → create a project.</li>
+                <li>APIs &amp; Services → <b>Enable</b> the “Google Calendar API”.</li>
+                <li>OAuth consent screen → External → add your own email under <b>Test users</b>.</li>
+                <li>Credentials → Create credentials → <b>OAuth client ID</b> → type <b>Web application</b>.</li>
+                <li>Under “Authorized JavaScript origins”, add this exact origin:
+                  <code style={{display:"inline-block",background:"#fff",border:`1px solid ${LINE}`,borderRadius:5,padding:"1px 7px",margin:"0 0 0 6px"}}>{window.location.origin}</code>
+                </li>
+                <li>Copy the Client ID and paste it here:</li>
+              </ol>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                <input defaultValue={clientId} placeholder="xxxxxx.apps.googleusercontent.com"
+                  onBlur={(e)=>saveClientId(e.target.value)}
+                  style={{...fld,minWidth:320,flex:1}} />
+                <button onClick={connectGoogle} style={{fontSize:13,padding:"7px 16px",borderRadius:7,border:"none",background:V,color:"#fff",fontWeight:600,cursor:"pointer"}}>Connect</button>
+              </div>
+              <div style={{marginTop:8,fontSize:12,color:FAINT}}>Stored only in this browser. You can re-open Setup anytime via the ⚙ icon.</div>
+            </div>
+          </div>
+        )}
+      </header>
+
+      <main style={{maxWidth:920,margin:"0 auto",padding:"0 20px"}}>
+        {/* quick add */}
+        <div style={{background:CARD,border:`1px solid ${LINE}`,borderRadius:12,padding:14,marginTop:18,boxShadow:"0 1px 2px rgba(0,0,0,.03)"}}>
+          <input ref={inputRef} value={draft} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addTask()}
+            placeholder="Add a task — type it and press Enter"
+            style={{width:"100%",border:"none",fontSize:16,padding:"4px 2px 10px",background:"transparent",color:INK}} />
+          <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",borderTop:`1px solid ${LINE}`,paddingTop:10}}>
+            <div style={{display:"inline-flex",border:`1px solid ${LINE}`,borderRadius:7,overflow:"hidden"}}>
+              {[["task","Task"],["meeting","Meeting"]].map(([k,l])=>(
+                <button key={k} onClick={()=>setDraftKind(k)} style={{fontSize:13,padding:"6px 12px",border:"none",cursor:"pointer",background:draftKind===k?INK:"transparent",color:draftKind===k?"#fff":SOFT}}>{l}</button>
+              ))}
+            </div>
+            <select value={draftProject} onChange={e=>setDraftProject(e.target.value)} style={fld}>
+              {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <select value={draftPrio} onChange={e=>setDraftPrio(Number(e.target.value))} style={{...fld,color:PRIO[draftPrio].color,fontWeight:600}}>
+              <option value={1}>P1 · Now</option><option value={2}>P2 · Soon</option><option value={3}>P3 · Ongoing</option><option value={0}>— none</option>
+            </select>
+            <input type="date" value={draftDue} onChange={e=>setDraftDue(e.target.value)} style={{...fld,color:SOFT}} />
+            <input type="time" value={draftTime} onChange={e=>setDraftTime(e.target.value)} title="Time (optional — gives a timed calendar event + reminder)" style={{...fld,color:SOFT}} />
+            {draftKind==="meeting" && (<>
+              <span style={{color:FAINT,fontSize:13}}>–</span>
+              <input type="time" value={draftEnd} onChange={e=>setDraftEnd(e.target.value)} title="End time" style={{...fld,color:SOFT}} />
+              <input value={draftLoc} onChange={e=>setDraftLoc(e.target.value)} placeholder="Location (optional)" style={{...fld,minWidth:120}} />
+            </>)}
+            <button onClick={addTask} style={{marginLeft:"auto",background:V,color:"#fff",border:"none",borderRadius:7,padding:"7px 18px",fontSize:14,fontWeight:600,cursor:"pointer"}}>Add</button>
+          </div>
+        </div>
+
+        {/* controls */}
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",margin:"16px 0 8px"}}>
+          <div style={{display:"inline-flex",border:`1px solid ${LINE}`,borderRadius:999,overflow:"hidden"}}>
+            {["priority","project"].map(g=>(
+              <button key={g} onClick={()=>setGroupBy(g)} style={{fontSize:13,padding:"5px 14px",border:"none",cursor:"pointer",background:groupBy===g?INK:"transparent",color:groupBy===g?"#fff":SOFT}}>{g==="priority"?"By priority":"By project"}</button>
+            ))}
+          </div>
+          <span style={{width:1,height:20,background:LINE}} />
+          <Chip active={filter==="all"} onClick={()=>setFilter("all")}>All</Chip>
+          <Chip active={filter==="today"} onClick={()=>setFilter("today")}>Today</Chip>
+          <Chip active={filter==="week"} onClick={()=>setFilter("week")}>This week</Chip>
+          <Chip active={filter==="overdue"} onClick={()=>setFilter("overdue")}>Overdue</Chip>
+          <Chip active={filter==="p1"} onClick={()=>setFilter("p1")}>P1 only</Chip>
+          <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search…" style={{marginLeft:"auto",fontSize:13,padding:"6px 12px",borderRadius:999,border:`1px solid ${LINE}`,background:CARD,color:INK,minWidth:120}} />
+        </div>
+
+        {sections.length===0 && (
+          <div style={{color:FAINT,padding:"40px 20px",textAlign:"center"}} className="serif">Nothing under this view. Add a task above, or change the filter.</div>
+        )}
+
+        {sections.map(sec=>(
+          <section key={sec.key} style={{marginBottom:22}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
+              <span style={{width:9,height:9,borderRadius:3,background:sec.color,display:"inline-block"}} />
+              <h2 className="serif" style={{fontSize:15,fontWeight:600,margin:0,color:INK}}>{sec.pinned?"★ ":""}{sec.title}</h2>
+              <span style={{fontSize:12,color:FAINT}}>{sec.items.length}</span>
+            </div>
+            <div style={{background:CARD,border:`1px solid ${LINE}`,borderRadius:12,overflow:"hidden"}}>
+              {sec.items.map((t,i)=>{
+                const pr=projById[t.projectId];
+                const overdue=t.due&&t.due<today&&!t.done;
+                const isToday=t.due===today;
+                const editing=editingId===t.id;
+                return (
+                  <div key={t.id} className="carrel-task" style={{display:"flex",alignItems:"flex-start",gap:10,padding:"11px 14px 11px 0",borderTop:i?`1px solid ${LINE}`:"none"}}>
+                    <span style={{width:4,alignSelf:"stretch",background:PRIO[t.priority].color,flexShrink:0,opacity:t.done?0.35:1}} />
+                    <button onClick={()=>patch(t.id,{done:!t.done})} aria-label="toggle done" style={{marginTop:1,width:19,height:19,borderRadius:5,flexShrink:0,cursor:"pointer",border:`1.5px solid ${t.done?"#4F7A66":FAINT}`,background:t.done?"#4F7A66":"transparent",color:"#fff",fontSize:12,lineHeight:"16px"}}>{t.done?"✓":""}</button>
+
+                    {!editing ? (
+                      <div style={{flex:1,minWidth:0}}>
+                        <div onDoubleClick={()=>setEditingId(t.id)} style={{fontSize:14.5,lineHeight:1.35,color:t.done?FAINT:INK,textDecoration:t.done?"line-through":"none",wordBreak:"break-word"}}>{t.title}</div>
+                        <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center",marginTop:5}}>
+                          <button onClick={()=>cyclePrio(t.id,t.priority)} title="Cycle priority" style={{fontSize:11,fontWeight:700,letterSpacing:".03em",border:`1px solid ${PRIO[t.priority].color}`,color:PRIO[t.priority].color,background:"transparent",borderRadius:5,padding:"1px 7px",cursor:"pointer"}}>{PRIO[t.priority].label}</button>
+                          {groupBy!=="project" && pr && (<span style={{fontSize:12,color:V,background:LAPSOFT,borderRadius:5,padding:"2px 8px"}}>{pr.name}</span>)}
+                          {t.kind==="meeting" && (<span style={{fontSize:11,color:"#4F7A66",border:"1px solid #4F7A6655",borderRadius:5,padding:"1px 6px"}}>meeting</span>)}
+                          {t.due && (<span style={{fontSize:12,fontWeight:overdue?600:400,color:overdue?"#A23B2E":isToday?"#BE861C":FAINT}}>{overdue?"⚠ ":""}{fmtDue(t.due)}{t.time?` · ${t.time}${t.endTime?"–"+t.endTime:""}`:""}{isToday?" · today":""}</span>)}
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{flex:1,display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+                        <input autoFocus defaultValue={t.title}
+                          onKeyDown={e=>{ if(e.key==="Enter"){patch(t.id,{title:e.target.value.trim()||t.title});setEditingId(null);} if(e.key==="Escape")setEditingId(null); }}
+                          onBlur={e=>patch(t.id,{title:e.target.value.trim()||t.title})}
+                          style={{flex:1,minWidth:160,fontSize:14,padding:"6px 8px",borderRadius:6,border:`1px solid ${V}`}} />
+                        <select value={t.projectId} onChange={e=>patch(t.id,{projectId:e.target.value})} style={{...fld,fontSize:12.5}}>
+                          {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                        <input type="date" value={t.due||""} onChange={e=>patch(t.id,{due:e.target.value||null})} style={{...fld,fontSize:12.5}} />
+                        <input type="time" value={t.time||""} onChange={e=>patch(t.id,{time:e.target.value||null})} title="Time" style={{...fld,fontSize:12.5}} />
+                        <input value={t.location||""} onChange={e=>patch(t.id,{location:e.target.value||null})} placeholder="Location" style={{...fld,fontSize:12.5,minWidth:90}} />
+                        <button className="ghostbtn" onClick={()=>setEditingId(null)} style={{color:V,fontWeight:600}}>Done</button>
+                      </div>
+                    )}
+
+                    {!editing && (
+                      <div style={{display:"flex",alignItems:"center",flexShrink:0}}>
+                        {t.due && (<button className="ghostbtn" onClick={()=>toCalendar(t)} title="Add to Google Calendar (writes directly)">📅</button>)}
+                        <button className="ghostbtn" onClick={()=>setEditingId(t.id)} title="Edit">✎</button>
+                        <button className="ghostbtn" onClick={()=>remove(t.id)} title="Delete">✕</button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+
+        {/* manage projects */}
+        <div style={{marginTop:28,borderTop:`1px solid ${LINE}`,paddingTop:14}}>
+          <button className="ghostbtn" onClick={()=>setManageOpen(o=>!o)} style={{fontSize:13,color:SOFT}}>{manageOpen?"▾":"▸"} Manage projects ({projects.length})</button>
+          {manageOpen && (
+            <div style={{marginTop:10}}>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:12}}>
+                {projects.map(p=>(
+                  <span key={p.id} style={{fontSize:12.5,background:TINT,border:`1px solid ${LINE}`,borderRadius:7,padding:"4px 8px",display:"inline-flex",gap:6,alignItems:"center"}}>
+                    {p.pinned?"★ ":""}{p.name}<span style={{color:FAINT}}>· {p.group}</span>
+                    <button className="ghostbtn" style={{padding:"0 3px"}} onClick={()=>removeProject(p.id)} title="Remove">✕</button>
+                  </span>
+                ))}
+              </div>
+              <NewProject onAdd={addProject} fld={fld} V={V} />
+              <div style={{marginTop:14}}>
+                <button className="ghostbtn" onClick={resetAll} style={{fontSize:12.5,color:"#A23B2E",border:`1px solid ${LINE}`}}>Reset to original seed</button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <p style={{fontSize:11.5,color:FAINT,marginTop:22,lineHeight:1.6}}>
+          📅 writes the item straight into your Google Calendar — timed items become events with a 30-min popup reminder, dated tasks go in as all-day. Google then sends the notifications. Connect once via the button up top. Everything saves in this browser.
+        </p>
+      </main>
+
+      {toast && (
+        <div style={{position:"fixed",bottom:20,left:"50%",transform:"translateX(-50%)",background:INK,color:"#fff",padding:"10px 18px",borderRadius:10,fontSize:13.5,maxWidth:"90vw",boxShadow:"0 6px 20px rgba(0,0,0,.25)",zIndex:20}}>{toast}</div>
+      )}
+    </div>
+  );
+}
+
+function NewProject({onAdd,fld,V}){
+  const [name,setName]=useState(""); const [group,setGroup]=useState("Other");
+  return (
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+      <input value={name} onChange={e=>setName(e.target.value)} placeholder="New project name"
+        onKeyDown={e=>{ if(e.key==="Enter"){onAdd(name,group);setName("");} }} style={{...fld,background:"#fff",minWidth:170}} />
+      <select value={group} onChange={e=>setGroup(e.target.value)} style={{...fld,background:"#fff"}}>
+        {GROUPS.map(g=><option key={g} value={g}>{g}</option>)}
+      </select>
+      <button onClick={()=>{onAdd(name,group);setName("");}} style={{background:V,color:"#fff",border:"none",borderRadius:7,padding:"6px 14px",fontSize:13,fontWeight:600,cursor:"pointer"}}>Add project</button>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
